@@ -15,7 +15,6 @@ jobs:
       - name: Install Android SDK parts
         run: |
           SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
-          echo "sdkmanager: $SDKM"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-34" "build-tools;34.0.0"
       - name: Build APK
@@ -24,3 +23,33 @@ jobs:
         with:
           name: NoteIt-apk
           path: NoteIt-source/noteit/NoteIt.apk
+
+      # ── 가상 태블릿에서 직접 켜 보기 (오류 기록 확인용) ──
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_tablet
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: |
+            adb install -r NoteIt-source/noteit/NoteIt.apk
+            adb logcat -c
+            adb shell am start -W -n com.noteit.app/.MainActivity
+            sleep 20
+            adb exec-out screencap -p > screen.png
+            echo "===== NOTEIT LOG START ====="
+            adb logcat -d | grep -E "AndroidRuntime|FATAL|NoteIt|chromium.*(ERROR|Uncaught)|com.noteit" | tail -120
+            echo "===== NOTEIT LOG END ====="
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-screen
+          path: screen.png
