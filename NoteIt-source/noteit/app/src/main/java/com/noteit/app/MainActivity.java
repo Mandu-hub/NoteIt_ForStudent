@@ -86,23 +86,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashLogger();
         dataDir = new File(getFilesDir(), "data");
         //noinspection ResultOfMethodCallIgnored
         dataDir.mkdirs();
-
-        Window w = getWindow();
-        w.setStatusBarColor(Color.parseColor("#F3F1EC"));
-        w.setNavigationBarColor(Color.parseColor("#F3F1EC"));
-        if (Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController c = w.getInsetsController();
-            if (c != null) {
-                c.setSystemBarsAppearance(
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-            }
-        } else {
-            w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        }
 
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             WebView.setWebContentsDebuggingEnabled(true);
@@ -137,8 +124,82 @@ public class MainActivity extends Activity {
         });
 
         setContentView(web);
+        // 시스템 바 꾸미기는 화면(setContentView)을 붙인 뒤에 해야 한다 (전에 하면 튕김)
+        try {
+            Window w = getWindow();
+            w.setStatusBarColor(Color.parseColor("#F3F1EC"));
+            w.setNavigationBarColor(Color.parseColor("#F3F1EC"));
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsAppearance(
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                }
+            } else {
+                w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            }
+        } catch (Throwable ignored) {
+        }
         handleIncoming(getIntent());
         web.loadUrl(ORIGIN + "/index.html");
+        showLastCrash();
+    }
+
+    // ───────────────────────── 오류 기록 ─────────────────────────
+
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                e.printStackTrace(new java.io.PrintWriter(sw));
+                writeCrash("앱 오류 (" + t.getName() + ")\n" + sw);
+            } catch (Throwable ignored) {
+            }
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
+    private void writeCrash(String text) {
+        try (FileOutputStream out = new FileOutputStream(new File(getFilesDir(), "crash.txt"))) {
+            String head = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") / " + Build.MANUFACTURER + " " + Build.MODEL + "\n";
+            out.write((head + text).getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 지난번에 튕겼다면 오류 내용을 보여주고 복사할 수 있게 한다 */
+    private void showLastCrash() {
+        File f = new File(getFilesDir(), "crash.txt");
+        if (!f.isFile()) return;
+        String text;
+        try (FileInputStream in = new FileInputStream(f)) {
+            text = new String(readAll(in), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            text = "(오류 기록을 읽지 못함)";
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+        if (text.length() > 6000) text = text.substring(0, 6000);
+        final String msg = text;
+        android.widget.TextView tv = new android.widget.TextView(this);
+        tv.setText(msg);
+        tv.setTextIsSelectable(true);
+        tv.setTextSize(12);
+        tv.setPadding(40, 24, 40, 24);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(tv);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("지난번에 앱이 꺼졌어요")
+                .setView(sv)
+                .setPositiveButton("오류 내용 복사", (d, w) -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("NoteIt 오류", msg));
+                    android.widget.Toast.makeText(this, "복사했어요. 그대로 붙여넣어 보내 주세요", android.widget.Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("닫기", null)
+                .show();
     }
 
     @Override
@@ -173,7 +234,7 @@ public class MainActivity extends Activity {
 
     // ───────────────────────── 가상 서버 ─────────────────────────
 
-    private class LocalClient extends WebViewClient {
+    public class LocalClient extends WebViewClient {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
             Uri u = req.getUrl();
@@ -188,7 +249,7 @@ public class MainActivity extends Activity {
                 }
                 InputStream in = getAssets().open("www" + path, AssetManager.ACCESS_STREAMING);
                 return ok(mimeOf(path), in, false);
-            } catch (IOException e) {
+            } catch (Exception e) {
                 return notFound();
             }
         }
@@ -207,6 +268,18 @@ public class MainActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             pageReady = true;
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+            writeCrash("화면 엔진 종료 (메모리 부족=" + !detail.didCrash() + ")");
+            if (web != null) {
+                ((android.view.ViewGroup) web.getParent()).removeView(web);
+                web.destroy();
+                web = null;
+            }
+            recreate();
+            return true;
         }
     }
 
@@ -264,7 +337,7 @@ public class MainActivity extends Activity {
 
     // ───────────────────────── JS 브리지 ─────────────────────────
 
-    private class Bridge {
+    public class Bridge {
         @JavascriptInterface
         public String readText(String rel) {
             File f = safeFile(rel);
